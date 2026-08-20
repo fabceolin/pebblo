@@ -101,6 +101,24 @@ def _run_benchmark_mode(facts_path: str, user: str, doc: str, repeats: int) -> N
     print(json.dumps(payload))
 
 
+def _format_chains(seed) -> list:
+    """Render each member_of-rooted ownership chain in `seed` as one
+    human-readable line, walking `owns` edges from each user's starting dept
+    until a node with no further owns edge is reached. Derived straight from
+    the actual facts (not a hardcoded shape), so it never drifts from what
+    `n_chain` really produced."""
+    owns_map = dict(seed.owns)
+    lines = []
+    for user, start in seed.member_of:
+        chain = [start]
+        node = start
+        while node in owns_map:
+            node = owns_map[node]
+            chain.append(node)
+        lines.append(f"  {user} --member_of--> " + " --owns--> ".join(chain))
+    return lines
+
+
 def _run_demo(n_chain: int) -> None:
     """Human-readable demo: builds the default seed graph and runs the core
     access-check scenarios from seed_data.py's I/O matrix."""
@@ -119,6 +137,11 @@ def _run_demo(n_chain: int) -> None:
     print(f"CAP-1: Prolog naive per-query reasoner  (n_chain={n_chain}, "
           f"fact-base size={seed.fact_count})")
     print(f"Facts loaded from: {facts_path}\n")
+
+    print("Graph shape:")
+    for line in _format_chains(seed):
+        print(line)
+    print()
 
     reasoner = PrologReasoner(facts_path)
     all_ok = True

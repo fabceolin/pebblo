@@ -23,6 +23,7 @@ string, so a decision can be explained after the fact instead of only made.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 
@@ -44,10 +45,6 @@ class Finding:
     score: float
     evidence: str
 
-    @property
-    def key(self) -> tuple:
-        return (self.start, self.end, self.label)
-
 
 # ---------------------------------------------------------------------------
 # Stage 0 - triage
@@ -55,16 +52,43 @@ class Finding:
 
 _STRUCTURED_HINT = re.compile(r"[0-9]|[A-Z]{4,}")
 
+# A capitalised token that is not starting a sentence: not proof of a name, but
+# a necessary condition for one, and cheap to test.
+_NAME_HINT = re.compile(r"(?<![.!?]\s)(?<!^)(?<!\n)\b[A-Z][a-z]{2,}", re.MULTILINE)
 
-def triage(text: str) -> bool:
-    """True if the text could possibly hold a structured identifier.
 
-    Cheapest possible filter. A snippet with no digit and no run of capitals
-    cannot contain an account number, a key or a national ID. Prose-only chunks
-    are a large share of any real corpus, and every one of them skipped here is
-    a model call that never happens downstream.
+def may_hold_identifier(text: str) -> bool:
+    """True if the text could hold a structured identifier. Gates stages 1 to 3.
+
+    A snippet with no digit and no run of capitals cannot contain an account
+    number, a key or a national ID.
     """
     return bool(_STRUCTURED_HINT.search(text))
+
+
+def may_hold_name(text: str) -> bool:
+    """True if the text could hold a person or organisation. Gates stage 4.
+
+    This gate has to be different from the one above, and finding that out cost
+    a bug: the first version of this module used the identifier gate for the
+    whole cascade, which silently discarded any document whose only sensitive
+    content was a name, because names carry no digits. A single test document
+    with nothing but a person in it exposed it.
+
+    The condition is deliberately weak. It is not evidence of a name, only the
+    absence of a reason to rule one out, which is all a triage gate should ever
+    claim.
+    """
+    return bool(_NAME_HINT.search(text))
+
+
+def triage(text: str) -> bool:
+    """True if any stage could still find something. Cheapest filter there is.
+
+    Prose-only chunks are a large share of any real corpus, and each one stopped
+    here is a spaCy pass and possibly an LLM call that never happens.
+    """
+    return may_hold_identifier(text) or may_hold_name(text)
 
 
 # ---------------------------------------------------------------------------
@@ -124,12 +148,12 @@ def stage_validated(text: str) -> list[Finding]:
     """Identifiers that can be checked against their own issuing rules.
 
     Not all of these are check digits. A credit card carries a Luhn digit and a
-    CPF and CNPJ carry two each, so those are true self-proving values. A US SSN
-    has no check digit at all: stdnum validates its allocation ranges instead,
-    rejecting the 000, 666 and 900-plus area numbers that were never issued.
-    Both kinds are treated the same way here because they share the property
-    that matters: the decision is made from the value itself, not from the words
-    around it.
+    routing number carries a weighted checksum, so those are self-proving. A US
+    SSN and an EIN have no check digit at all: stdnum validates their allocation
+    ranges instead, rejecting the area numbers and prefixes that were never
+    issued. All of them are treated the same way here because they share the
+    property that matters: the decision comes from the value itself, not from
+    the words around it.
 
     That property is the whole point of putting this stage first. A validated
     finding is context-independent, so it survives a table dump or a CSV where
@@ -272,6 +296,127 @@ def stage_contextual(text: str, taken: list[Finding]) -> list[Finding]:
 
 
 # ---------------------------------------------------------------------------
+# Stage 4 - trained NER, for entities that have meaning but no shape
+# ---------------------------------------------------------------------------
+
+_SPACY_LABELS = {"PERSON": "person-name", "ORG": "organization", "GPE": "location"}
+_nlp = None
+
+
+def _load_nlp():
+    """Load spaCy on first use, never at import.
+
+    Loading eagerly would defeat the point of the cascade: a corpus whose
+    snippets are all settled by rules should never pay for a model it does not
+    reach. The lazy load is what makes the routing measurement honest.
+    """
+    global _nlp
+    if _nlp is None:
+        import spacy
+
+        _nlp = spacy.load("en_core_web_lg")
+    return _nlp
+
+
+def stage_trained_ner(text: str, taken: list[Finding]) -> list[Finding]:
+    """People, organisations and places: meaning, not shape.
+
+    A name is a name because of what it refers to, so no pattern reaches it and
+    no check digit can confirm it. This is the first stage that costs real money,
+    and everything above exists to keep text away from it.
+
+    The score is deliberately below the validated stages: a statistical tag is
+    weaker evidence than a check digit, and the precedence rules should say so.
+    """
+    out: list[Finding] = []
+    for ent in _load_nlp()(text).ents:
+        label = _SPACY_LABELS.get(ent.label_)
+        if label is None:
+            continue
+        if _overlaps_any(ent.start_char, ent.end_char, taken):
+            continue
+        out.append(
+            Finding(
+                label,
+                ent.start_char,
+                ent.end_char,
+                4,
+                0.6,
+                f"spaCy NER tagged {ent.label_}",
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Stage 5 - the residue, and only the residue
+# ---------------------------------------------------------------------------
+
+_RESIDUE_HINT = re.compile(r"[A-Za-z]{2,}[-/][A-Za-z0-9]{2,}|\b[A-Z]{2,}-?\d{3,}")
+
+_RESIDUE_PROMPT = (
+    "You are auditing one snippet for sensitive identifiers that pattern "
+    "matching missed. Site-specific schemes count: case numbers, badge numbers, "
+    "member or reference ids. Ordinary words, dates and amounts do not.\n\n"
+    "Return only a JSON list of the exact substrings, copied character for "
+    'character from the text. Return [] if there are none.\n\nText:\n"""\n{text}\n"""'
+)
+
+
+def has_residue(text: str, taken: list[Finding]) -> bool:
+    """Whether anything is left that would justify paying for stage 5.
+
+    The snippet must contain something shaped like an identifier scheme, and that
+    something must not already be claimed by an earlier stage. A snippet failing
+    this gate never reaches the network, which is the whole economic argument for
+    the cascade, so the gate is kept separate and testable.
+    """
+    return any(
+        not _overlaps_any(m.start(), m.end(), taken)
+        for m in _RESIDUE_HINT.finditer(text)
+    )
+
+
+def stage_llm_residue(text: str, taken: list[Finding], generate) -> list[Finding]:
+    """Ask a model only about what nothing else could explain.
+
+    Callers are expected to have checked `has_residue` first; this function does
+    make the call.
+
+    `generate` is injected rather than imported so this module keeps no opinion
+    about which backend is in use, and so the harness can count the calls.
+    """
+    raw = generate([{"role": "user", "content": _RESIDUE_PROMPT.format(text=text)}])
+    if not raw:
+        return []
+    try:
+        values = json.loads(raw)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(values, list):
+        return []
+
+    out: list[Finding] = []
+    for value in values:
+        if not isinstance(value, str) or len(value) < 3:
+            continue
+        start = text.find(value)
+        if start < 0 or _overlaps_any(start, start + len(value), taken + out):
+            continue
+        out.append(
+            Finding(
+                "internal-identifier",
+                start,
+                start + len(value),
+                5,
+                0.5,
+                "no rule or model explained it; LLM identified a site-specific scheme",
+            )
+        )
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Precedence - replaces the LLM judge for overlapping spans
 # ---------------------------------------------------------------------------
 
@@ -324,15 +469,34 @@ class Result:
     findings: list[Finding]
     proofs: list[str]
     triaged_out: bool
+    reached_ner: bool = False
+    reached_llm: bool = False
 
 
-def analyze(text: str) -> Result:
-    """Run the cascade over one snippet."""
+def analyze(text: str, generate=None, max_stage: int = 5) -> Result:
+    """Run the cascade over one snippet.
+
+    `generate` supplies stage 5; without it the cascade stops after stage 4, which
+    is a legitimate deployment (no LLM in the path at all) and not a degraded one.
+    `max_stage` exists so the cost of each stage can be measured by turning the
+    later ones off.
+    """
     if not triage(text):
         return Result([], [], triaged_out=True)
 
-    findings = stage_validated(text)
-    findings += stage_closed_prefix(text, findings)
-    findings += stage_contextual(text, findings)
+    findings: list[Finding] = []
+    if may_hold_identifier(text):
+        findings = stage_validated(text)
+        findings += stage_closed_prefix(text, findings)
+        findings += stage_contextual(text, findings)
+
+    reached_ner = reached_llm = False
+    if max_stage >= 4 and may_hold_name(text):
+        reached_ner = True
+        findings += stage_trained_ner(text, findings)
+    if max_stage >= 5 and generate is not None and has_residue(text, findings):
+        reached_llm = True
+        findings += stage_llm_residue(text, findings, generate)
+
     kept, proofs = resolve_precedence(findings)
-    return Result(kept, proofs, triaged_out=False)
+    return Result(kept, proofs, False, reached_ner, reached_llm)

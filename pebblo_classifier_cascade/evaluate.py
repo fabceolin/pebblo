@@ -128,12 +128,37 @@ def run_shipped(docs: list[Document], timing: Timing) -> dict[str, list[Detectio
     return out
 
 
-def run_cascade(docs: list[Document], timing: Timing) -> dict[str, list[Detection]]:
+CASCADE_ROUTING = {"triaged_out": 0, "reached_ner": 0, "reached_llm": 0}
+
+
+def run_cascade(
+    docs: list[Document], timing: Timing, with_llm: bool = False
+) -> dict[str, list[Detection]]:
+    """Run the cascade, optionally letting stage 5 reach a model.
+
+    Without `with_llm` the cascade stops after stage 4, which is a real
+    deployment choice rather than a degraded one: no LLM in the path at all.
+    """
+    generate = None
+    if with_llm:
+        from pebblo.text_generation.text_generation import TextGeneration
+
+        text_gen = TextGeneration()
+
+        def generate(messages):  # noqa: F811
+            timing.llm_calls += 1
+            return text_gen.generate(messages)
+
     out: dict[str, list[Detection]] = {}
     for doc in docs:
         started = time.perf_counter()
-        result = cascade.analyze(doc.text)
+        result = cascade.analyze(doc.text, generate=generate)
         timing.per_doc[doc.name] = time.perf_counter() - started
+
+        CASCADE_ROUTING["triaged_out"] += int(result.triaged_out)
+        CASCADE_ROUTING["reached_ner"] += int(result.reached_ner)
+        CASCADE_ROUTING["reached_llm"] += int(result.reached_llm)
+
         out[doc.name] = [
             Detection(f.label, f.start, f.end, f.stage) for f in result.findings
         ]
@@ -250,16 +275,20 @@ def report(name: str, scored: Score) -> None:
     )
 
     if scored.by_stage:
+        names = {
+            1: "validated",
+            2: "closed prefix",
+            3: "contextual",
+            4: "trained NER",
+            5: "LLM residue",
+        }
         print("\nresolved by stage:")
-        names = {0: "triaged out", 1: "validated", 2: "closed prefix", 3: "contextual"}
-        for stage in sorted(scored.by_stage):
-            count = scored.by_stage[stage]
+        for stage, title in names.items():
+            count = scored.by_stage.get(stage, 0)
             print(
-                f"  stage {stage} ({names.get(stage, '?')}): {count} "
-                f"({count / max(tp, 1):.0%} of correct findings)"
+                f"  stage {stage} ({title:14}): {count:>3} "
+                f"({count / max(tp, 1):>4.0%} of correct findings)"
             )
-        print("  stage 4 (trained NER) : 0")
-        print("  stage 5 (LLM)         : 0")
 
     if scored.false_positives:
         print("\nfalse positives:")
@@ -286,6 +315,18 @@ def report_timing(name: str, timing: Timing) -> None:
     print(f"  median per document          : {timing.median:8.3f} s")
     print(f"  slowest document             : {slowest_secs:8.3f} s  ({slowest_doc})")
     print(f"  LLM round trips              : {timing.llm_calls:8d}")
+    if name.startswith("proposed"):
+        total = len(timing.per_doc)
+        print("\nrouting (what each stage was asked to look at):")
+        print(
+            f"  stopped at triage            : {CASCADE_ROUTING['triaged_out']:3} of {total}"
+        )
+        print(
+            f"  reached stage 4, trained NER : {CASCADE_ROUTING['reached_ner']:3} of {total}"
+        )
+        print(
+            f"  reached stage 5, LLM         : {CASCADE_ROUTING['reached_llm']:3} of {total}"
+        )
 
 
 def main() -> int:
@@ -324,9 +365,13 @@ def main() -> int:
         timings[label] = Timing()
         results[label] = score(docs, run_shipped(docs, timings[label]))
     if args.only != "shipped":
-        label = "proposed: deterministic cascade"
+        label = (
+            "proposed: cascade, stages 0-5"
+            if args.with_llm
+            else "proposed: cascade, stages 0-4 (no LLM in the path)"
+        )
         timings[label] = Timing()
-        results[label] = score(docs, run_cascade(docs, timings[label]))
+        results[label] = score(docs, run_cascade(docs, timings[label], args.with_llm))
 
     if args.json:
         print(

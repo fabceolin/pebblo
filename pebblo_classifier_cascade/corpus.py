@@ -25,10 +25,6 @@ class Span:
     label: str
     note: str = ""
 
-    @property
-    def key(self) -> tuple:
-        return (self.start, self.end, self.label)
-
 
 @dataclass(frozen=True)
 class Decoy:
@@ -152,7 +148,9 @@ def _bare_identifiers() -> Document:
     """
     return (
         _Builder()
-        .add("Row 118 | Alvarez, M. | ")
+        .add("Row 118 | ")
+        .pii("Alvarez, M.", "person-name", "abbreviated, in a table cell")
+        .add(" | ")
         .pii("222-85-4836", "us-ssn", "same value as us_identity, no context word")
         .add(" | ")
         .pii("371449635398431", "credit-card-number", "no context word")
@@ -280,6 +278,66 @@ def _business_bad_checksums() -> Document:
     )
 
 
+def _open_domain() -> Document:
+    """Sensitive content with no pattern to match: a person and an employer.
+
+    Nothing here has a shape, a check digit or an issuer prefix. A name is a name
+    because of what it means, not because of how it is spelled, so no amount of
+    regex reaches it. This is the case a trained NER exists for, and it is here to
+    make the cascade pay for that stage rather than pretend the need away.
+    """
+    return (
+        _Builder()
+        .add("Grievance intake note, confidential.\nThe complainant is ")
+        .pii("Marcus Whitfield", "person-name", "open domain, no pattern to match")
+        .add(", currently employed by ")
+        .pii("Aldridge Financial Group", "organization", "open domain")
+        .add(" in the compliance team. He asked that his manager not be informed.\n")
+        .build("open_domain", "What needs a trained model rather than a rule?")
+    )
+
+
+def _unknown_scheme() -> Document:
+    """An internal identifier scheme that no catalogue could know in advance.
+
+    Every enterprise mints its own: case numbers, badge numbers, member ids. They
+    carry no public check digit and no issuer prefix, so rules cannot know them
+    and a NER trained on public PII has never seen them either. What marks this
+    one as sensitive is the sentence around it.
+
+    This is the residue the cascade is designed to hand to an LLM, and it is here
+    to measure how much of the corpus actually gets that far.
+    """
+    return (
+        _Builder()
+        .add("Case file, HR investigations.\nThe employee badge on record is ")
+        .pii("EMP-2024-88371", "internal-identifier", "site-specific scheme")
+        .add(" and the related grievance reference is ")
+        .pii("GRV/7741/B", "internal-identifier", "site-specific scheme")
+        .add(".\nDo not circulate outside the panel.\n")
+        .build("unknown_scheme", "What reaches the most expensive stage?")
+    )
+
+
+def _prose_only() -> Document:
+    """Ordinary prose with nothing sensitive and nothing structured.
+
+    Expected findings: zero, and more importantly, expected cost: zero. In a real
+    corpus most chunks look like this, and the cheapest useful thing a pipeline
+    can do is recognise them before spending anything.
+    """
+    return (
+        _Builder()
+        .add(
+            "Meeting notes. The team agreed to revisit the onboarding flow next "
+            "quarter, once the current migration has settled. No decisions were "
+            "recorded, and the group will reconvene after the summer break to "
+            "review whether the approach still makes sense.\n"
+        )
+        .build("prose_only", "Can cheap triage keep prose away from the models?")
+    )
+
+
 def build_corpus() -> list[Document]:
     """The full corpus, in a stable order."""
     return [
@@ -293,6 +351,9 @@ def build_corpus() -> list[Document]:
         _decimal_trap(),
         _business_identifiers(),
         _business_bad_checksums(),
+        _open_domain(),
+        _unknown_scheme(),
+        _prose_only(),
     ]
 
 

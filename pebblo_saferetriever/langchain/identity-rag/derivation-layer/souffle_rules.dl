@@ -1,0 +1,33 @@
+// souffle_rules.dl -- CAP-2: compiled Datalog transitive grant relation.
+//
+// Mirrors prolog_reasoner.py's `grant/2` rule 1:1 (same predicate names, same
+// clause shape) so both engines are provably solving the same relation over
+// the same facts:
+//
+//   edge(A, B) :- member_of(A, B).
+//   edge(A, B) :- owns(A, B).
+//   grant(A, B) :- edge(A, B).
+//   grant(A, B) :- edge(A, C), grant(C, B).
+//
+// Facts are read from member_of.facts / owns.facts (tab-separated, written by
+// kg_store.py) in the directory passed to `souffle -F`. The materialized
+// transitive closure is written to grant.csv in the directory passed to
+// `souffle -D`. Souffle computes this whole relation ONCE per `recompute()`
+// call (semi-naive fixpoint evaluation) -- everything downstream is then a
+// flat CSV/dict lookup, not a fresh proof per query.
+
+.decl member_of(user: symbol, entity: symbol)
+.input member_of(filename="member_of.facts")
+
+.decl owns(owner: symbol, owned: symbol)
+.input owns(filename="owns.facts")
+
+.decl edge(a: symbol, b: symbol)
+edge(A, B) :- member_of(A, B).
+edge(A, B) :- owns(A, B).
+
+.decl grant(a: symbol, b: symbol)
+.output grant(filename="grant.csv")
+
+grant(A, B) :- edge(A, B).
+grant(A, B) :- edge(A, C), grant(C, B).

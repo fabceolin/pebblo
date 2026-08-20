@@ -35,20 +35,40 @@ class Detection:
 # ---------------------------------------------------------------------------
 
 
+SHIPPED_DEGRADED: dict[str, str] = {}
+
+
 def run_shipped(docs: list[Document]) -> dict[str, list[Detection]]:
     """The project's own EntityClassifier, deterministic path (use_llm off).
 
     Imported lazily because it pulls in Presidio, spaCy and the whole app
     config, which takes a few seconds and is not needed for the cascade run.
+
+    The success path of `presidio_entity_classifier_and_anonymizer` returns four
+    values and its exception path returns three, so unpacking four is what
+    `doc_helper` and `classification` both do and what raises a confusing
+    ValueError when anything inside fails. This adapter accepts either arity and
+    records the degradation instead, because reproducing the production symptom
+    is more useful here than crashing on it.
     """
     from pebblo.entity_classifier.entity_classifier import EntityClassifier
 
     classifier = EntityClassifier()
     out: dict[str, list[Detection]] = {}
     for doc in docs:
-        _, _, _, details = classifier.presidio_entity_classifier_and_anonymizer(
-            doc.text
-        )
+        details: dict | None = None
+        try:
+            returned = classifier.presidio_entity_classifier_and_anonymizer(doc.text)
+            if len(returned) == 4:
+                details = returned[3]
+            else:
+                SHIPPED_DEGRADED[doc.name] = (
+                    "classifier returned the 3-value exception tuple; a caller "
+                    "unpacking 4 gets ValueError and reports zero findings"
+                )
+        except Exception as exc:  # noqa: BLE001 - mirroring doc_helper's own catch
+            SHIPPED_DEGRADED[doc.name] = f"{type(exc).__name__}: {exc}"
+
         found: list[Detection] = []
         for label, items in (details or {}).items():
             for item in items:
@@ -198,6 +218,11 @@ def report(name: str, scored: Score) -> None:
         print("\nboundary drift on otherwise correct findings:")
         for doc, label, delta in scored.boundary_drift:
             print(f"  {doc}: {label}  {delta:+d} chars")
+
+    if SHIPPED_DEGRADED and name.startswith("shipped"):
+        print("\nsilent degradation (reported zero findings, did not raise):")
+        for doc, why in SHIPPED_DEGRADED.items():
+            print(f"  {doc}: {why}")
 
 
 def main() -> int:

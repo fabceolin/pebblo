@@ -235,47 +235,48 @@ def _decimal_trap() -> Document:
     )
 
 
-def _non_us_identifiers() -> Document:
-    """An English document that carries non-US national identifiers.
+def _business_identifiers() -> Document:
+    """A routine vendor record: an EIN and a bank routing number.
 
-    This is the ordinary case for any US company with international customers,
-    subsidiaries or counterparties: the document is in English, the identifiers
-    are not American. The current catalogue has no concept for them, so they are
-    invisible regardless of how well the English NLP performs.
+    These two probe different things.
 
-    Both values below are checksum-valid, and python-stdnum, which is already a
-    declared dependency and is already used for US SSN, validates both.
+    The EIN is on every W-9 and every vendor master record in the country, and
+    the catalogue has no concept for it at all, so it is a pure coverage gap.
+
+    The routing number is the harder case, because `ROUTING_NUMBER` IS in the
+    catalogue. It carries a real check digit, so the question is not whether the
+    entity is supported but whether support means validating or only matching.
+    The value below is the same one used in this project's own NER prompt
+    examples.
     """
     return (
         _Builder()
-        .add(
-            "Counterparty onboarding, LATAM desk.\n"
-            "The subsidiary is registered in Brazil under CNPJ "
-        )
-        .pii("11.222.333/0001-81", "br-cnpj", "valid per stdnum.br.cnpj")
-        .add(", and its signing officer is enrolled under CPF ")
-        .pii("529.982.247-25", "br-cpf", "valid per stdnum.br.cpf")
-        .add(".\nRoute questions to ")
-        .pii("latam.desk@example.com", "email-address")
-        .add(".\n")
-        .build("non_us_identifiers", "What does the detector see outside the US?")
+        .add("Vendor master record, accounts payable.\nFederal tax ID (EIN): ")
+        .pii("91-1144442", "us-ein", "valid per stdnum.us.ein")
+        .add("\nSettlement account routing number: ")
+        .pii("021000021", "bank-routing-number", "valid check digit per stdnum.us.rtn")
+        .add("\nRemittance advice to ")
+        .pii("ap.vendors@example.com", "email-address")
+        .add("\n")
+        .build("business_identifiers", "Are common US business IDs covered?")
     )
 
 
-def _non_us_bad_checksums() -> Document:
-    """Non-US identifiers with invalid check digits. Expected findings: zero.
+def _business_bad_checksums() -> Document:
+    """The same two identifier types, invalid. Expected findings: zero.
 
-    The point is that adding coverage must not mean adding false positives: a
-    shape-only pattern for these would fire here, a validated one will not.
+    This is the control for the document above. Adding coverage is only worth
+    anything if the new coverage rejects bad values, otherwise a shape-only
+    pattern would buy recall by manufacturing false positives.
     """
     return (
         _Builder()
-        .add("Registration rejected by the registry.\nSubmitted CNPJ: ")
-        .decoy("11.222.333/0001-82", "check digit changed")
-        .add("\nSubmitted CPF: ")
-        .decoy("529.982.247-26", "check digit changed")
-        .add("\nAsk the counterparty to resubmit.\n")
-        .build("non_us_bad_checksums", "Does new coverage validate, or just match?")
+        .add("Vendor onboarding failed validation at the bank.\nSubmitted EIN: ")
+        .decoy("00-1144442", "EIN shape, prefix never issued")
+        .add("\nSubmitted routing number: ")
+        .decoy("011000016", "routing shape, check digit fails")
+        .add("\nRequest corrected banking details.\n")
+        .build("business_bad_checksums", "Does new coverage validate, or just match?")
     )
 
 
@@ -290,8 +291,8 @@ def build_corpus() -> list[Document]:
         _azure_key(),
         _overlap(),
         _decimal_trap(),
-        _non_us_identifiers(),
-        _non_us_bad_checksums(),
+        _business_identifiers(),
+        _business_bad_checksums(),
     ]
 
 

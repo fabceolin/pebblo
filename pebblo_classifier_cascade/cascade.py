@@ -26,8 +26,8 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-from stdnum.br import cnpj as br_cnpj
-from stdnum.br import cpf as br_cpf
+from stdnum.us import ein as us_ein
+from stdnum.us import rtn as us_rtn
 from stdnum.us import ssn as us_ssn
 
 from pebblo.entity_classifier.utils.regex_pattern import regex_secrets_patterns
@@ -94,16 +94,19 @@ _VALIDATED = (
         "Luhn checksum passed",
     ),
     (
-        "br-cpf",
-        re.compile(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"),
-        lambda v: br_cpf.is_valid(v),
-        "stdnum.br.cpf check digits passed",
+        # Not currently in the entity catalogue at all.
+        "us-ein",
+        re.compile(r"\b\d{2}-\d{7}\b"),
+        lambda v: us_ein.is_valid(v),
+        "stdnum.us.ein prefix is an issued range",
     ),
     (
-        "br-cnpj",
-        re.compile(r"\b\d{2}\.\d{3}\.\d{3}/\d{4}-\d{2}\b"),
-        lambda v: br_cnpj.is_valid(v),
-        "stdnum.br.cnpj check digits passed",
+        # ROUTING_NUMBER is already in the catalogue; this entry is here to ask
+        # whether being in the catalogue means the check digit is verified.
+        "bank-routing-number",
+        re.compile(r"\b\d{9}\b"),
+        lambda v: us_rtn.is_valid(v),
+        "stdnum.us.rtn check digit passed",
     ),
     (
         # Not a checksum, but a closed grammar: an address either parses or it
@@ -135,9 +138,9 @@ def stage_validated(text: str) -> list[Finding]:
     reconsiders; when it fails the candidate is dropped and never becomes a
     false positive.
 
-    This is also the cheapest stage to extend. The two Brazilian entries exist
-    because python-stdnum is already a declared dependency of this project and
-    is already used here for the US SSN.
+    This is also the cheapest stage to extend. The EIN and routing number
+    entries cost one line each, because python-stdnum is already a declared
+    dependency of this project and is already used here for the US SSN.
     """
     out: list[Finding] = []
     for label, shape, validate, evidence in _VALIDATED:

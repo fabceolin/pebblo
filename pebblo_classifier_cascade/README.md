@@ -5,17 +5,22 @@ Pebblo's own entity classifier. It answers one question with numbers instead of
 opinion: how much of PII detection can be settled by deterministic instruments
 that cost nothing, before a trained model or an LLM is asked anything at all?
 
-**The short answer, measured:** on a corpus of 10 documents holding 16 known
-findings, the current deterministic path recovers **8 of 16** with **no false
-positives**. Reordering the same work as a cascade, plus two one-line pattern
-fixes and two new validators, recovers **15 of 16**, still with **no false
-positives** and still with **zero model calls**.
+**The short answer, measured** on a corpus of 10 documents holding 16 known
+findings, in three configurations:
 
 ```
-                          recall    precision   LLM calls
-shipped (use_llm off)      0.50       1.00          0
-deterministic cascade      0.94       1.00          0
+                                  recall  precision   wall, 10 docs   LLM calls
+shipped, no LLM reachable          0.50      1.00           1.011 s       1
+shipped, judge LLM reachable       0.56      0.90          63.564 s       1
+deterministic cascade              0.94      1.00           0.002 s       0
 ```
+
+Reading the rows in order: with `use_llm` off and no endpoint available, the
+classifier still tries to call one, and quietly loses a whole document when it
+fails. Give it a healthy endpoint and it recovers one finding, spends 63 seconds
+doing it, and picks the wrong label on another. Do the same work as a cascade of
+deterministic stages and 15 of the 16 findings resolve with no model in the path
+at all.
 
 Everything below is reproducible with one command. See [Running it](#running-it).
 
@@ -71,6 +76,56 @@ never fires, which is presumably why it has not been seen.
 The cascade's answer is that overlap resolution should not be a network call at
 all. Four ordered precedence rules settle it locally and record why the winner
 won.
+
+---
+
+## What the judge does when it *can* reach a model
+
+Giving the judge a healthy endpoint removes the silent failure, so it is the
+fairer comparison and the more interesting one. The document that triggers it
+contains `021000021`, which two recognizers both claim: `ROUTING_NUMBER` and
+`US_BANK_NUMBER`. The judge was asked to pick.
+
+It answered **`us-bank-account-number`**, and dropped the routing number.
+
+That value is a real Federal Reserve routing number whose check digit validates,
+and it is the same value this repository's own NER prompt lists under
+`BANK_ROUTING_NUMBER` in its examples. The correct answer was available from the
+number itself, and it is also written into the project's own prompt library.
+
+The call took **63.4 seconds**, and the other nine documents together took under
+a tenth of a second. That shape matters more than the absolute number: LLM cost
+here is not spread evenly, it lands entirely on documents with overlapping
+spans, which are the documents with the densest sensitive data. This is tail
+latency that arrives exactly when the content is most sensitive.
+
+In the cascade the same ambiguity never reaches a judge, because the check digit
+settles it first, in microseconds. Two nine-digit runs in this corpus show both
+directions of that:
+
+```
+021000021   rtn check digit passes  -> claimed at stage 1 as bank-routing-number
+331410736   rtn check digit fails   -> released by stage 1, falls to stage 3,
+                                       where "passport" nearby claims it
+```
+
+Validation is doing double duty there: it claims the value it can prove and
+releases the one it cannot, which is what leaves the genuinely ambiguous case
+for context to decide.
+
+Worth stating plainly: **the precedence rules never fired on this corpus.** Zero
+proofs were emitted, because validation resolved every conflict before one could
+form. The rules are there for the cases this corpus does not contain, and on
+this evidence they are untested.
+
+**The honest caveat, which matters:** 63.4 s is a 35B-parameter reasoning model
+quantized to IQ4_XS, running on the hardware named under
+[Running it](#running-it), answering one request with no batching. It is not
+your production model and the absolute number should not be read as yours. What
+survives the caveat is structural: an overlap that a check digit decides in
+microseconds was routed to a language model, which was slower by orders of
+magnitude and got it wrong. A smaller model would be faster; it would not make
+the routing correct.
 
 ---
 
@@ -148,12 +203,18 @@ wins would not be worth reading.
 - **Only the deterministic path was measured** (`use_llm` off). Nothing here
   speaks to what the LLM recognizer adds when it is switched on and healthy.
 - **The fail-open chain needs an unreachable endpoint.** With a working LLM the
-  judge returns and the failure does not occur.
+  judge returns and that particular failure does not occur.
 - **The topic classifier was not measured at all**, because
   `daxa-ai/pebblo-classifier-v2` and `pebblo_classifier_v3` are private and a
   clean clone cannot load them.
-- **No latency claim is made.** The cascade is not faster than the current code
-  on ten documents. The claim is about what never needs to reach a model.
+- **The judge was driven by a substitute model**, not yours: a 35B-A3B reasoning
+  model at IQ4_XS on local hardware. One run, temperature 0, no batching. The
+  wrong-label result is one sample on one document, and a different model may
+  well answer correctly. Treat the latency figure as illustrative of shape, not
+  as a measurement of your stack.
+- **The cascade's 0.002 s covers only stages 0 to 3.** A real deployment would
+  add a trained NER for open-domain entities, and that is not free. The claim is
+  about what never needs to reach it.
 - **One of these numbers was wrong before it was right.** The first version of
   this corpus asserted that `123-45-6789` was an invalid SSN. It is valid, and
   the harness caught the error in its own gold before it caught anything in the
@@ -191,7 +252,20 @@ repository installs it today).
 python -m pebblo_classifier_cascade.evaluate           # both, side by side
 python -m pebblo_classifier_cascade.evaluate --json    # machine readable
 python -m pebblo_classifier_cascade.corpus             # print the gold corpus
+
+# to give the overlap judge a reachable endpoint, any OpenAI-compatible one:
+API_BASE_URL=http://localhost:8000/v1 MODEL_NAME=your-model \
+  python -m pebblo_classifier_cascade.evaluate --with-llm
 ```
+
+**Where the numbers came from.** Every figure above was measured, none is
+estimated. The classifier and the cascade ran on an Intel i3-10105, 8 threads,
+Linux 6.8, Python 3.12, with the project's pinned dependencies. The judge model
+was `Qwen3.6-35B-A3B` at `UD-IQ4_XS`, served by Ollama on the same host, which
+carries 4× RTX 3060 12 GB and a Tesla P40 24 GB. Timing brackets the
+classification call only, excluding process start, model load and corpus
+construction. LLM round trips are counted by wrapping `TextGeneration.generate`
+from the harness, so the code under test is unmodified.
 
 | file | what it holds |
 |---|---|

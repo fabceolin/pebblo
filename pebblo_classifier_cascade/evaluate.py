@@ -15,8 +15,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import statistics
 import sys
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 
 from pebblo_classifier_cascade import cascade
 from pebblo_classifier_cascade.corpus import Document, build_corpus
@@ -30,6 +33,34 @@ class Detection:
     stage: int | None = None
 
 
+@dataclass
+class Timing:
+    """Wall clock per document, plus how many LLM round trips it took.
+
+    Timed strictly around the classification call, so it excludes model loading,
+    process start and corpus construction. Absolute numbers are specific to the
+    machine that produced them; the ratio between the rows is the part that
+    carries over.
+    """
+
+    per_doc: dict[str, float] = field(default_factory=dict)
+    llm_calls: int = 0
+
+    @property
+    def total(self) -> float:
+        return sum(self.per_doc.values())
+
+    @property
+    def slowest(self) -> tuple[str, float]:
+        if not self.per_doc:
+            return ("-", 0.0)
+        return max(self.per_doc.items(), key=lambda kv: kv[1])
+
+    @property
+    def median(self) -> float:
+        return statistics.median(self.per_doc.values()) if self.per_doc else 0.0
+
+
 # ---------------------------------------------------------------------------
 # Adapters. Each returns detections in a common shape.
 # ---------------------------------------------------------------------------
@@ -38,11 +69,14 @@ class Detection:
 SHIPPED_DEGRADED: dict[str, str] = {}
 
 
-def run_shipped(docs: list[Document]) -> dict[str, list[Detection]]:
+def run_shipped(docs: list[Document], timing: Timing) -> dict[str, list[Detection]]:
     """The project's own EntityClassifier, deterministic path (use_llm off).
 
     Imported lazily because it pulls in Presidio, spaCy and the whole app
-    config, which takes a few seconds and is not needed for the cascade run.
+    config, which takes a few seconds and is not needed for the cascade run, and
+    because the LLM endpoint has to be set in the environment before
+    `text_generation` is imported: it reads BACKEND, MODEL_NAME and API_BASE_URL
+    into module-level constants at import time.
 
     The success path of `presidio_entity_classifier_and_anonymizer` returns four
     values and its exception path returns three, so unpacking four is what
@@ -52,11 +86,24 @@ def run_shipped(docs: list[Document]) -> dict[str, list[Detection]]:
     is more useful here than crashing on it.
     """
     from pebblo.entity_classifier.entity_classifier import EntityClassifier
+    from pebblo.text_generation.text_generation import TextGeneration
+
+    # Count LLM round trips without touching the code under test. The judge is
+    # reached through this method, so wrapping it counts every call the
+    # classifier makes, including the ones it makes when use_llm is off.
+    original_generate = TextGeneration.generate
+
+    def counting_generate(self, *args, **kwargs):
+        timing.llm_calls += 1
+        return original_generate(self, *args, **kwargs)
+
+    TextGeneration.generate = counting_generate  # type: ignore[method-assign]
 
     classifier = EntityClassifier()
     out: dict[str, list[Detection]] = {}
     for doc in docs:
         details: dict | None = None
+        started = time.perf_counter()
         try:
             returned = classifier.presidio_entity_classifier_and_anonymizer(doc.text)
             if len(returned) == 4:
@@ -68,6 +115,7 @@ def run_shipped(docs: list[Document]) -> dict[str, list[Detection]]:
                 )
         except Exception as exc:  # noqa: BLE001 - mirroring doc_helper's own catch
             SHIPPED_DEGRADED[doc.name] = f"{type(exc).__name__}: {exc}"
+        timing.per_doc[doc.name] = time.perf_counter() - started
 
         found: list[Detection] = []
         for label, items in (details or {}).items():
@@ -75,13 +123,17 @@ def run_shipped(docs: list[Document]) -> dict[str, list[Detection]]:
                 start, end = item["location"].split("_")
                 found.append(Detection(label, int(start), int(end)))
         out[doc.name] = found
+
+    TextGeneration.generate = original_generate  # type: ignore[method-assign]
     return out
 
 
-def run_cascade(docs: list[Document]) -> dict[str, list[Detection]]:
+def run_cascade(docs: list[Document], timing: Timing) -> dict[str, list[Detection]]:
     out: dict[str, list[Detection]] = {}
     for doc in docs:
+        started = time.perf_counter()
         result = cascade.analyze(doc.text)
+        timing.per_doc[doc.name] = time.perf_counter() - started
         out[doc.name] = [
             Detection(f.label, f.start, f.end, f.stage) for f in result.findings
         ]
@@ -225,6 +277,17 @@ def report(name: str, scored: Score) -> None:
             print(f"  {doc}: {why}")
 
 
+def report_timing(name: str, timing: Timing) -> None:
+    if not timing.per_doc:
+        return
+    slowest_doc, slowest_secs = timing.slowest
+    print("\nwall clock:")
+    print(f"  total for {len(timing.per_doc)} documents : {timing.total:8.3f} s")
+    print(f"  median per document          : {timing.median:8.3f} s")
+    print(f"  slowest document             : {slowest_secs:8.3f} s  ({slowest_doc})")
+    print(f"  LLM round trips              : {timing.llm_calls:8d}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true", help="machine readable output")
@@ -233,17 +296,37 @@ def main() -> int:
         choices=["shipped", "cascade"],
         help="run just one of the two",
     )
+    parser.add_argument(
+        "--with-llm",
+        action="store_true",
+        help=(
+            "point the shipped classifier's overlap judge at a reachable LLM. "
+            "Requires API_BASE_URL and MODEL_NAME in the environment. Without "
+            "this the judge has nowhere to call, which is itself a measured case."
+        ),
+    )
     args = parser.parse_args()
+
+    if args.with_llm and not os.environ.get("API_BASE_URL"):
+        print("--with-llm needs API_BASE_URL set in the environment", file=sys.stderr)
+        return 2
 
     docs = build_corpus()
     results: dict[str, Score] = {}
+    timings: dict[str, Timing] = {}
 
     if args.only != "cascade":
-        results["shipped: EntityClassifier (use_llm off)"] = score(
-            docs, run_shipped(docs)
+        label = (
+            "shipped: EntityClassifier, judge LLM reachable"
+            if args.with_llm
+            else "shipped: EntityClassifier, no LLM reachable"
         )
+        timings[label] = Timing()
+        results[label] = score(docs, run_shipped(docs, timings[label]))
     if args.only != "shipped":
-        results["proposed: deterministic cascade"] = score(docs, run_cascade(docs))
+        label = "proposed: deterministic cascade"
+        timings[label] = Timing()
+        results[label] = score(docs, run_cascade(docs, timings[label]))
 
     if args.json:
         print(
@@ -255,6 +338,15 @@ def main() -> int:
                         "by_stage": s.by_stage,
                         "false_positives": s.false_positives,
                         "boundary_drift": s.boundary_drift,
+                        "wall_seconds_total": round(timings[name].total, 4),
+                        "wall_seconds_median": round(timings[name].median, 4),
+                        "wall_seconds_per_doc": {
+                            k: round(v, 4) for k, v in timings[name].per_doc.items()
+                        },
+                        "llm_calls": timings[name].llm_calls,
+                        "degraded": SHIPPED_DEGRADED
+                        if name.startswith("shipped")
+                        else {},
                     }
                     for name, s in results.items()
                 },
@@ -265,21 +357,27 @@ def main() -> int:
 
     for name, scored in results.items():
         report(name, scored)
+        report_timing(name, timings[name])
 
     if len(results) == 2:
-        (_, before), (_, after) = results.items()
+        (b_name, before), (a_name, after) = results.items()
         b_tp, b_fn, b_fp = before.totals
         a_tp, a_fn, a_fp = after.totals
+        b_time, a_time = timings[b_name], timings[a_name]
         print(f"\n{'=' * 66}\ndelta\n{'=' * 66}")
         print(
-            f"recall    {_rate(b_tp, b_tp + b_fn)} -> {_rate(a_tp, a_tp + a_fn)}"
+            f"recall     {_rate(b_tp, b_tp + b_fn)} -> {_rate(a_tp, a_tp + a_fn)}"
             f"      ({b_tp}/{b_tp + b_fn} -> {a_tp}/{a_tp + a_fn} findings)"
         )
         print(
-            f"precision {_rate(b_tp, b_tp + b_fp)} -> {_rate(a_tp, a_tp + a_fp)}"
+            f"precision  {_rate(b_tp, b_tp + b_fp)} -> {_rate(a_tp, a_tp + a_fp)}"
             f"      ({b_fp} -> {a_fp} false positives)"
         )
-        print("model calls   0 -> 0        LLM calls   0 -> 0")
+        print(
+            f"wall total {b_time.total:7.3f}s -> {a_time.total:7.3f}s"
+            + (f"   ({b_time.total / a_time.total:.0f}x)" if a_time.total > 0 else "")
+        )
+        print(f"LLM calls  {b_time.llm_calls:7d}  -> {a_time.llm_calls:7d}")
     return 0
 
 
